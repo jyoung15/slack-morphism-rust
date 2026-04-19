@@ -1130,10 +1130,10 @@ pub struct SlackRichTextSection {
 }
 
 #[skip_serializing_none]
-#[derive(Debug, PartialEq, Clone, Serialize, Deserialize, Builder)]
+#[derive(Debug, PartialEq, Clone, Serialize, Deserialize)]
 pub struct SlackRichTextList {
     pub style: SlackRichTextListStyle,
-    pub elements: Vec<SlackRichTextSection>,
+    pub elements: Vec<SlackRichTextListItem>,
     pub indent: Option<u64>,
     pub offset: Option<u64>,
     pub border: Option<u64>,
@@ -1290,6 +1290,85 @@ impl From<SlackBlockRichTextInputElement> for SlackInputBlockElement {
     }
 }
 
+/// A list item in a `rich_text_list`.
+///
+/// Wraps `SlackRichTextSection` and carries the `"type": "rich_text_section"`
+/// tag on the wire. The invariant that list items must be sections is enforced
+/// by the type system: there is no way to construct a list whose items
+/// serialize as anything else, and no way to deserialize one either.
+#[derive(Debug, PartialEq, Clone)]
+pub struct SlackRichTextListItem(pub SlackRichTextSection);
+
+impl SlackRichTextList {
+    pub fn new<I>(style: SlackRichTextListStyle, elements: I) -> Self
+    where
+        I: IntoIterator,
+        I::Item: Into<SlackRichTextListItem>,
+    {
+        Self {
+            style,
+            elements: elements.into_iter().map(Into::into).collect(),
+            indent: None,
+            offset: None,
+            border: None,
+        }
+    }
+
+    pub fn with_indent(mut self, v: u64) -> Self {
+        self.indent = Some(v);
+        self
+    }
+    pub fn with_offset(mut self, v: u64) -> Self {
+        self.offset = Some(v);
+        self
+    }
+    pub fn with_border(mut self, v: u64) -> Self {
+        self.border = Some(v);
+        self
+    }
+}
+
+impl From<SlackRichTextSection> for SlackRichTextListItem {
+    fn from(s: SlackRichTextSection) -> Self {
+        Self(s)
+    }
+}
+
+impl From<SlackRichTextListItem> for SlackRichTextSection {
+    fn from(item: SlackRichTextListItem) -> Self {
+        item.0
+    }
+}
+
+impl AsRef<SlackRichTextSection> for SlackRichTextListItem {
+    fn as_ref(&self) -> &SlackRichTextSection {
+        &self.0
+    }
+}
+
+impl Serialize for SlackRichTextListItem {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut st = s.serialize_struct("rich_text_section", 2)?;
+        st.serialize_field("type", "rich_text_section")?;
+        st.serialize_field("elements", &self.0.elements)?;
+        st.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for SlackRichTextListItem {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        // Accept only {"type": "rich_text_section", ...}; reject any other tag.
+        #[derive(Deserialize)]
+        #[serde(tag = "type")]
+        enum Tagged {
+            #[serde(rename = "rich_text_section")]
+            Section(SlackRichTextSection),
+        }
+        Tagged::deserialize(d).map(|Tagged::Section(s)| SlackRichTextListItem(s))
+    }
+}
+
 #[derive(Debug, PartialEq, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum SlackImageUrlOrFile {
@@ -1429,7 +1508,10 @@ mod test {
                     assert_eq!(image.alt_text, "alt text for image");
                     match &image.image_url_or_file {
                         SlackImageUrlOrFile::ImageUrl { image_url } => {
-                            assert_eq!(image_url.as_str(), "https://s3-media3.fl.yelpcdn.com/bphoto/c7ed05m9lC2EmA3Aruue7A/o.jpg");
+                            assert_eq!(
+                                image_url.as_str(),
+                                "https://s3-media3.fl.yelpcdn.com/bphoto/c7ed05m9lC2EmA3Aruue7A/o.jpg"
+                            );
                         }
                         SlackImageUrlOrFile::SlackFile { slack_file } => {
                             panic!("Expected an image URL, not a Slack file: {:?}", slack_file);
@@ -1507,10 +1589,30 @@ mod test {
     #[test]
     fn test_rich_text_block_roundtrip() -> Result<(), Box<dyn std::error::Error>> {
         let payload = include_str!("./fixtures/slack_rich_text_block.json");
-        let block: SlackBlock = serde_json::from_str(payload)?;
-        let serialized = serde_json::to_string(&block)?;
-        let block2: SlackBlock = serde_json::from_str(&serialized)?;
-        assert_eq!(block, block2);
+
+        // Canonical form of the fixture (whitespace normalized, object key order
+        // normalized by serde_json's BTreeMap-backed Map).
+        let expected: serde_json::Value = serde_json::from_str(payload)?;
+
+        // Parse into typed model, then serialize back into a Value.
+        let block: SlackBlock = serde_json::from_value(expected.clone())?;
+        let actual: serde_json::Value = serde_json::to_value(&block)?;
+
+        assert_eq!(expected, actual);
+        Ok(())
+    }
+
+    #[test]
+    fn test_rich_text_list_serializes_section_type() -> Result<(), Box<dyn std::error::Error>> {
+        let list = SlackRichTextList::new(
+            SlackRichTextListStyle::Bullet,
+            vec![SlackRichTextSection::new(vec![
+                SlackRichTextInlineElement::Text(SlackRichTextText::new("x".into())),
+            ])],
+        );
+        let v = serde_json::to_value(&SlackRichTextElement::from(list))?;
+        let first_item = &v["elements"][0];
+        assert_eq!(first_item["type"], "rich_text_section");
         Ok(())
     }
 }

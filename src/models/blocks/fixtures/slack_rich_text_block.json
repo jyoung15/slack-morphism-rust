@@ -20,7 +20,7 @@
         },
         {
           "type": "link",
-          "url": "https://example.com",
+          "url": "https://example.com/",
           "text": "this link",
           "style": { "italic": true }
         },
